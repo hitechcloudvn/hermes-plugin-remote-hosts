@@ -7,6 +7,8 @@ name: Publish packages
 #   PyPI: trusted publishing (OIDC, environment "pypi"); skipped quietly until the pending publisher exists
 #   NuGet / RubyGems / Maven Central: skipped quietly until NUGET_API_KEY / RUBYGEMS_API_KEY /
 #   MAVEN_CENTRAL_* secrets exist
+#   pub.dev: automated publishing (OIDC) when repository variable PUB_DEV_ENABLED is 'true' (pub.dev needs
+#   the first version uploaded by hand)
 #   Go: asks proxy.golang.org to fetch the module version; Release: uploads SHA256SUMS
 # Đăng các gói có trong repo khi gắn tag phiên bản. Mọi bước kiểm "phiên bản đã có trên registry thì bỏ
 # qua", chạy lại an toàn. Kênh cần token/OIDC chưa cấu hình thì bỏ qua êm, không làm đỏ workflow.
@@ -44,6 +46,7 @@ jobs:
       nuget: ${{ steps.p.outputs.nuget }}
       gem: ${{ steps.p.outputs.gem }}
       go: ${{ steps.p.outputs.go }}
+      pub: ${{ steps.p.outputs.pub }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +80,7 @@ jobs:
           nuget = [f for f in find("*.csproj") if "Test" not in pathlib.Path(f).name and "<IsPackable>false" not in pathlib.Path(f).read_text()
                    and "Microsoft.VSSDK" not in pathlib.Path(f).read_text() and "<OutputType>Exe" not in pathlib.Path(f).read_text()]
           gem = find("*.gemspec")
+          pub = [str(pathlib.Path(f).parent) for f in find("pubspec.yaml") if "publish_to: none" not in pathlib.Path(f).read_text()]
           go = []
           for f in find("go.mod"):
               d = str(pathlib.Path(f).parent)
@@ -85,13 +89,13 @@ jobs:
                   go.append({"dir": d, "module": m.group(1)})
           root = prefix == ""
           if not root:  # a "<dir>/vX.Y.Z" tag only concerns the Go module in <dir>
-              npm = pypi = maven = nuget = gem = []
+              npm = pypi = maven = nuget = gem = pub = []
               go = [g for g in go if g["dir"] == prefix]
           with open(os.environ["GITHUB_OUTPUT"], "a") as o:
               o.write(f"version={version}\nroot={'true' if root else 'false'}\n")
-              for k, v in dict(npm=npm, pypi=pypi, maven=maven, nuget=nuget, gem=gem, go=go).items():
+              for k, v in dict(npm=npm, pypi=pypi, maven=maven, nuget=nuget, gem=gem, go=go, pub=pub).items():
                   o.write(f"{k}={json.dumps(v)}\n")
-              print(json.dumps(dict(tag=tag, version=version, npm=npm, pypi=pypi, maven=maven, nuget=nuget, gem=gem, go=go), indent=1))
+              print(json.dumps(dict(tag=tag, version=version, npm=npm, pypi=pypi, maven=maven, nuget=nuget, gem=gem, go=go, pub=pub), indent=1))
 
   go-proxy:
     needs: plan
@@ -412,6 +416,27 @@ jobs:
           gem push out.gem
       - if: env.RUBYGEMS_API_KEY == ''
         run: echo "::notice::RUBYGEMS_API_KEY not set - rubygems.org skipped"
+
+  pub-dev:
+    needs: plan
+    if: needs.plan.outputs.pub != '[]' && vars.PUB_DEV_ENABLED == 'true' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.plan.outputs.pub) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+      - name: Publish to pub.dev (automated publishing, OIDC)
+        working-directory: ${{ matrix.dir }}
+        run: |
+          name=$(awk '/^name:/{print $2; exit}' pubspec.yaml); ver=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
+          if curl -fs "https://pub.dev/api/packages/$name/versions/$ver" >/dev/null; then echo "$name $ver already on pub.dev - skipped"; exit 0; fi
+          dart pub get && dart pub publish --force
 
   checksums:
     needs: plan
