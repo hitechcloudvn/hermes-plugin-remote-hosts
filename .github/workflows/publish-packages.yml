@@ -117,10 +117,10 @@ jobs:
               echo "::notice::$mod: tag $t does not exist - skipped (subdirectory modules need a tag '$dir/vX.Y.Z')"; continue
             fi
             # the module path that counts is the one in go.mod at the Go tag (it can differ from the release tag)
-            tmod=$(curl -fsS "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$t/$dir/go.mod" | awk '/^module /{print $2; exit}') && [ -n "$tmod" ] && mod=$tmod
+            tmod=$(curl -fsS --retry 5 --retry-all-errors --retry-delay 5 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$t/$dir/go.mod" | awk '/^module /{print $2; exit}') && [ -n "$tmod" ] && mod=$tmod
             esc=$(echo "$mod" | sed -E 's/([A-Z])/!\L\1/g')
             for i in 1 2 3 4 5; do
-              code=$(curl -s -o /tmp/info -w '%{http_code}' "https://proxy.golang.org/$esc/@v/v$VERSION.info")
+              code=$(curl -s --retry 3 --retry-all-errors -o /tmp/info -w '%{http_code}' "https://proxy.golang.org/$esc/@v/v$VERSION.info")
               [ "$code" = 200 ] && break; sleep 20
             done
             if [ "$code" = 200 ]; then echo "$mod@v$VERSION: $(cat /tmp/info)"; echo "https://pkg.go.dev/$mod@v$VERSION" >> "$GITHUB_STEP_SUMMARY"
@@ -160,8 +160,15 @@ jobs:
           npm pkg set name="$gname" repository.type=git repository.url="git+https://github.com/$GITHUB_REPOSITORY.git" repository.directory="${{ matrix.dir }}"
           npm pkg delete publishConfig
           npm install --no-audit --no-fund
-          npm run build --if-present
-          npm publish --registry https://npm.pkg.github.com --ignore-scripts
+          # some packages call tsc without listing typescript in devDependencies
+          if grep -q '"build": *"tsc' package.json && [ ! -f tsconfig.json ]; then echo "build is tsc but there is no tsconfig.json - publishing the sources as they are"
+          else
+            if grep -q '"build":.*tsc' package.json && [ ! -x node_modules/.bin/tsc ]; then npm install --no-save --no-audit --no-fund typescript; fi
+            npm run build --if-present
+          fi
+          out=$(npm publish --registry https://npm.pkg.github.com --ignore-scripts 2>&1) || {
+            echo "$out"; echo "$out" | grep -q -E 'E409|409 Conflict|cannot publish over' && { echo "$gname@$ver already on GitHub Packages - skipped"; exit 0; }; exit 1; }
+          echo "$out"
           echo "npm (GitHub Packages): $gname@$ver" >> "$GITHUB_STEP_SUMMARY"
 
   npm:
@@ -201,7 +208,15 @@ jobs:
       - name: Build
         if: steps.mode.outputs.mode != 'skip'
         working-directory: ${{ matrix.dir }}
-        run: npm install --no-audit --no-fund && npm run build --if-present
+        run: |
+          # publishConfig.registry may point at GitHub Packages; this job publishes to registry.npmjs.org
+          npm pkg delete publishConfig.registry
+          npm install --no-audit --no-fund
+          if grep -q '"build": *"tsc' package.json && [ ! -f tsconfig.json ]; then echo "build is tsc but there is no tsconfig.json - publishing the sources as they are"
+          else
+            if grep -q '"build":.*tsc' package.json && [ ! -x node_modules/.bin/tsc ]; then npm install --no-save --no-audit --no-fund typescript; fi
+            npm run build --if-present
+          fi
       - name: Publish with trusted publishing (OIDC + provenance)
         if: steps.mode.outputs.mode == 'oidc'
         working-directory: ${{ matrix.dir }}
@@ -286,8 +301,12 @@ jobs:
           v=$(mvn -q -B -ntp help:evaluate -Dexpression=project.version -DforceStdout)
           url="https://maven.pkg.github.com/$GITHUB_REPOSITORY/$(echo "$g" | tr . /)/$a/$v/$a-$v.pom"
           if [ "$(curl -s -o /dev/null -w '%{http_code}' -u "x:$GITHUB_TOKEN" "$url")" = 200 ]; then echo "$g:$a:$v already on GitHub Packages - skipped"; exit 0; fi
-          mvn -B -ntp deploy -DskipTests -Dgpg.skip=true \
-            -DaltDeploymentRepository=github::https://maven.pkg.github.com/$GITHUB_REPOSITORY
+          set -o pipefail
+          if ! mvn -B -ntp deploy -DskipTests -Dgpg.skip=true \
+              -DaltDeploymentRepository=github::https://maven.pkg.github.com/$GITHUB_REPOSITORY 2>&1 | tee /tmp/mvn.log; then
+            grep -q -E 'status code: 409|Conflict \(409\)' /tmp/mvn.log && { echo "$g:$a:$v already on GitHub Packages (409) - skipped"; exit 0; }
+            exit 1
+          fi
           echo "Maven (GitHub Packages): $g:$a:$v" >> "$GITHUB_STEP_SUMMARY"
 
   maven-central:
@@ -457,7 +476,7 @@ jobs:
           # wait until the release workflow stops adding assets
           prev=-1; for i in $(seq 1 20); do n=$(gh release view "$TAG" --json assets --jq '.assets|length'); [ "$n" = "$prev" ] && [ "$n" != 0 ] && break; prev=$n; sleep 30; done
           mkdir -p assets && cd assets
-          gh release download "$TAG" --skip-existing
+          gh release download "$TAG" --skip-existing 2>/dev/null || true
           rm -f SHA256SUMS SHA256SUMS.txt
           [ -n "$(ls -A)" ] || { echo "release has no assets - skipped"; exit 0; }
           sha256sum -- * > ../SHA256SUMS && cat ../SHA256SUMS
