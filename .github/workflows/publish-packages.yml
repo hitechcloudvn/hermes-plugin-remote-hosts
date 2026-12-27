@@ -1,0 +1,464 @@
+name: Publish packages
+
+# Publishes the packages found in this repository at a version tag. Every step first checks whether
+# that version is already on the registry and skips it, so re-running is safe.
+#   GitHub Packages (GITHUB_TOKEN, always): npm @hitechcloudvn, Maven, NuGet, RubyGems
+#   npm (registry.npmjs.org): trusted publishing (OIDC) once configured, or NPM_TOKEN for the first release
+#   PyPI: trusted publishing (OIDC, environment "pypi"); skipped quietly until the pending publisher exists
+#   NuGet / RubyGems / Maven Central: skipped quietly until NUGET_API_KEY / RUBYGEMS_API_KEY /
+#   MAVEN_CENTRAL_* secrets exist
+#   pub.dev: automated publishing (OIDC) when repository variable PUB_DEV_ENABLED is 'true' (pub.dev needs
+#   the first version uploaded by hand)
+#   Go: asks proxy.golang.org to fetch the module version; Release: uploads SHA256SUMS
+# Đăng các gói có trong repo khi gắn tag phiên bản. Mọi bước kiểm "phiên bản đã có trên registry thì bỏ
+# qua", chạy lại an toàn. Kênh cần token/OIDC chưa cấu hình thì bỏ qua êm, không làm đỏ workflow.
+# Đăng lại một tag cũ: Actions → Publish packages → Run workflow → nhập tag (vd v0.1.0).
+
+on:
+  push:
+    tags: ['v*', '*/v*', '*/*/v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v0.1.0 or go/v0.1.0)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-packages-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_PACKAGES_OWNER: hitechcloudvn
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.p.outputs.version }}
+      root: ${{ steps.p.outputs.root }}
+      npm: ${{ steps.p.outputs.npm }}
+      pypi: ${{ steps.p.outputs.pypi }}
+      maven: ${{ steps.p.outputs.maven }}
+      nuget: ${{ steps.p.outputs.nuget }}
+      gem: ${{ steps.p.outputs.gem }}
+      go: ${{ steps.p.outputs.go }}
+      pub: ${{ steps.p.outputs.pub }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - id: p
+        name: Find package manifests at the tag
+        shell: python
+        run: |
+          import json, os, pathlib, re
+          tag = os.environ["TAG"]
+          prefix, _, ver = tag.rpartition("/")
+          version = ver[1:] if ver.startswith("v") else ver
+          skip = re.compile(r"(^|/)(node_modules|vendor|tests?|Tests|examples?|samples?|fixtures|testdata|third_party|hack|docs|\.github|build|dist|target|registry)(/|$)")
+          def find(pattern):
+              out = []
+              for p in sorted(pathlib.Path(".").rglob(pattern)):
+                  s = p.as_posix()
+                  if not skip.search(s):
+                      out.append(s)
+              return out
+          npm = []
+          for f in find("package.json"):
+              try:
+                  j = json.loads(pathlib.Path(f).read_text())
+              except Exception:
+                  continue
+              if j.get("name") and j.get("version") and not j.get("private") and not (j.get("engines") or {}).get("vscode"):
+                  npm.append(str(pathlib.Path(f).parent))
+          pypi = [str(pathlib.Path(f).parent) for f in find("pyproject.toml") if "[project]" in pathlib.Path(f).read_text() or "[tool.poetry]" in pathlib.Path(f).read_text()]
+          maven = [str(pathlib.Path(f).parent) for f in find("pom.xml")]
+          nuget = [f for f in find("*.csproj") if "Test" not in pathlib.Path(f).name and "<IsPackable>false" not in pathlib.Path(f).read_text()
+                   and "Microsoft.VSSDK" not in pathlib.Path(f).read_text() and "<OutputType>Exe" not in pathlib.Path(f).read_text()]
+          gem = find("*.gemspec")
+          pub = [str(pathlib.Path(f).parent) for f in find("pubspec.yaml") if "publish_to: none" not in pathlib.Path(f).read_text()]
+          go = []
+          for f in find("go.mod"):
+              d = str(pathlib.Path(f).parent)
+              m = re.search(r"^module\s+(\S+)", pathlib.Path(f).read_text(), re.M)
+              if m:
+                  go.append({"dir": d, "module": m.group(1)})
+          root = prefix == ""
+          if not root:  # a "<dir>/vX.Y.Z" tag only concerns the Go module in <dir>
+              npm = pypi = maven = nuget = gem = pub = []
+              go = [g for g in go if g["dir"] == prefix]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"version={version}\nroot={'true' if root else 'false'}\n")
+              for k, v in dict(npm=npm, pypi=pypi, maven=maven, nuget=nuget, gem=gem, go=go, pub=pub).items():
+                  o.write(f"{k}={json.dumps(v)}\n")
+              print(json.dumps(dict(tag=tag, version=version, npm=npm, pypi=pypi, maven=maven, nuget=nuget, gem=gem, go=go, pub=pub), indent=1))
+
+  go-proxy:
+    needs: plan
+    if: needs.plan.outputs.go != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask proxy.golang.org to fetch the module versions
+        env:
+          GO_MODULES: ${{ needs.plan.outputs.go }}
+          ROOT: ${{ needs.plan.outputs.root }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -u
+          fail=0
+          for row in $(echo "$GO_MODULES" | jq -c '.[]'); do
+            dir=$(echo "$row" | jq -r .dir); mod=$(echo "$row" | jq -r .module)
+            if [ "$dir" = "." ]; then t="v$VERSION"; else t="$dir/v$VERSION"; fi
+            if ! git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$t" >/dev/null; then
+              echo "::notice::$mod: tag $t does not exist - skipped (subdirectory modules need a tag '$dir/vX.Y.Z')"; continue
+            fi
+            # the module path that counts is the one in go.mod at the Go tag (it can differ from the release tag)
+            tmod=$(curl -fsS "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$t/$dir/go.mod" | awk '/^module /{print $2; exit}') && [ -n "$tmod" ] && mod=$tmod
+            esc=$(echo "$mod" | sed -E 's/([A-Z])/!\L\1/g')
+            for i in 1 2 3 4 5; do
+              code=$(curl -s -o /tmp/info -w '%{http_code}' "https://proxy.golang.org/$esc/@v/v$VERSION.info")
+              [ "$code" = 200 ] && break; sleep 20
+            done
+            if [ "$code" = 200 ]; then echo "$mod@v$VERSION: $(cat /tmp/info)"; echo "https://pkg.go.dev/$mod@v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+            else echo "::error::$mod@v$VERSION: proxy.golang.org answered $code: $(head -c 300 /tmp/info)"; fail=1; fi
+          done
+          exit $fail
+
+  npm-github:
+    needs: plan
+    if: needs.plan.outputs.npm != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.plan.outputs.npm) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: '@hitechcloudvn'
+      - name: Publish to GitHub Packages as @hitechcloudvn/<name>
+        working-directory: ${{ matrix.dir }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name=$(node -p "require('./package.json').name"); ver=$(node -p "require('./package.json').version")
+          gname="@$GH_PACKAGES_OWNER/${name#@*/}"
+          if npm view "$gname@$ver" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "$gname@$ver already on GitHub Packages - skipped"; exit 0; fi
+          npm pkg set name="$gname" repository.type=git repository.url="git+https://github.com/$GITHUB_REPOSITORY.git" repository.directory="${{ matrix.dir }}"
+          npm pkg delete publishConfig
+          npm install --no-audit --no-fund
+          npm run build --if-present
+          npm publish --registry https://npm.pkg.github.com --ignore-scripts
+          echo "npm (GitHub Packages): $gname@$ver" >> "$GITHUB_STEP_SUMMARY"
+
+  npm:
+    needs: plan
+    if: needs.plan.outputs.npm != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.plan.outputs.npm) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Choose trusted publishing (OIDC) or NPM_TOKEN
+        id: mode
+        working-directory: ${{ matrix.dir }}
+        env:
+          HAS_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+        run: |
+          name=$(node -p "require('./package.json').name"); ver=$(node -p "require('./package.json').version")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if npm view "$name@$ver" version >/dev/null 2>&1; then echo "$name@$ver already on npm - skipped"; echo "mode=skip" >> "$GITHUB_OUTPUT"; exit 0; fi
+          enc=$(node -p "encodeURIComponent(process.argv[1])" "$name")
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" | jq -r .value)
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $oidc" "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/$enc")
+          if [ "$code" = 201 ] || [ "$code" = 200 ]; then echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_TOKEN" = true ]; then echo "mode=token" >> "$GITHUB_OUTPUT"
+          else echo "::notice::$name: no npm trusted publisher and no NPM_TOKEN yet - skipped (see huong-dan-dang-goi)"; echo "mode=skip" >> "$GITHUB_OUTPUT"; fi
+      - name: Build
+        if: steps.mode.outputs.mode != 'skip'
+        working-directory: ${{ matrix.dir }}
+        run: npm install --no-audit --no-fund && npm run build --if-present
+      - name: Publish with trusted publishing (OIDC + provenance)
+        if: steps.mode.outputs.mode == 'oidc'
+        working-directory: ${{ matrix.dir }}
+        run: npm install -g npm@^11.5.1 && npm publish --provenance --access public --ignore-scripts
+      - name: Publish with NPM_TOKEN (first release)
+        if: steps.mode.outputs.mode == 'token'
+        working-directory: ${{ matrix.dir }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public --ignore-scripts
+
+  pypi:
+    needs: plan
+    if: needs.plan.outputs.pypi != '[]'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        dir: ${{ fromJSON(needs.plan.outputs.pypi) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build sdist and wheel
+        working-directory: ${{ matrix.dir }}
+        run: python -m pip install -q build && python -m build --outdir "$GITHUB_WORKSPACE/pypi-dist"
+      - name: Check version and trusted publisher
+        id: mode
+        run: |
+          name=$(ls pypi-dist/*.tar.gz | head -1 | xargs -n1 basename | sed -E 's/-[0-9][^-]*\.tar\.gz$//')
+          ver=$(ls pypi-dist/*.tar.gz | head -1 | xargs -n1 basename | sed -E 's/^.*-([0-9][^-]*)\.tar\.gz$/\1/')
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/$name/$ver/json")" = 200 ]; then
+            echo "$name $ver already on PyPI - skipped"; echo "mode=skip" >> "$GITHUB_OUTPUT"; exit 0; fi
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=pypi" | jq -r .value)
+          if curl -sS -X POST https://pypi.org/_/oidc/mint-token -d "{\"token\":\"$oidc\"}" | jq -e '.token' >/dev/null; then
+            echo "mode=publish" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$name: PyPI trusted publisher not configured yet (pypi.org → Publishing → pending publisher, workflow publish-packages.yml, environment pypi) - skipped"
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish to PyPI (trusted publishing)
+        if: steps.mode.outputs.mode == 'publish'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/
+          skip-existing: true
+
+  maven-github:
+    needs: plan
+    if: needs.plan.outputs.maven != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.plan.outputs.maven) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Deploy to GitHub Packages (Maven)
+        working-directory: ${{ matrix.dir }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          g=$(mvn -q -B -ntp help:evaluate -Dexpression=project.groupId -DforceStdout); a=$(mvn -q -B -ntp help:evaluate -Dexpression=project.artifactId -DforceStdout)
+          v=$(mvn -q -B -ntp help:evaluate -Dexpression=project.version -DforceStdout)
+          url="https://maven.pkg.github.com/$GITHUB_REPOSITORY/$(echo "$g" | tr . /)/$a/$v/$a-$v.pom"
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' -u "x:$GITHUB_TOKEN" "$url")" = 200 ]; then echo "$g:$a:$v already on GitHub Packages - skipped"; exit 0; fi
+          mvn -B -ntp deploy -DskipTests -Dgpg.skip=true \
+            -DaltDeploymentRepository=github::https://maven.pkg.github.com/$GITHUB_REPOSITORY
+          echo "Maven (GitHub Packages): $g:$a:$v" >> "$GITHUB_STEP_SUMMARY"
+
+  maven-central:
+    needs: plan
+    if: needs.plan.outputs.maven != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.plan.outputs.maven) }}
+    env:
+      MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+      MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+      MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+      MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+    steps:
+      - if: env.MAVEN_CENTRAL_USERNAME == '' || env.MAVEN_GPG_PRIVATE_KEY == ''
+        run: echo "::notice::Maven Central secrets not set - skipped"
+      - uses: actions/checkout@v4
+        if: env.MAVEN_CENTRAL_USERNAME != '' && env.MAVEN_GPG_PRIVATE_KEY != ''
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-java@v4
+        if: env.MAVEN_CENTRAL_USERNAME != '' && env.MAVEN_GPG_PRIVATE_KEY != ''
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build, sign and upload a bundle to the Central Portal
+        if: env.MAVEN_CENTRAL_USERNAME != '' && env.MAVEN_GPG_PRIVATE_KEY != ''
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          g=$(mvn -q -B -ntp help:evaluate -Dexpression=project.groupId -DforceStdout); a=$(mvn -q -B -ntp help:evaluate -Dexpression=project.artifactId -DforceStdout)
+          v=$(mvn -q -B -ntp help:evaluate -Dexpression=project.version -DforceStdout)
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' "https://repo1.maven.org/maven2/$(echo "$g" | tr . /)/$a/$v/$a-$v.pom")" = 200 ]; then echo "$g:$a:$v already on Maven Central - skipped"; exit 0; fi
+          mvn -B -ntp -DskipTests package org.apache.maven.plugins:maven-source-plugin:3.3.1:jar-no-fork org.apache.maven.plugins:maven-javadoc-plugin:3.11.2:jar -Ddoclint=none
+          echo "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
+          d="bundle/$(echo "$g" | tr . /)/$a/$v"; mkdir -p "$d"
+          cp pom.xml "$d/$a-$v.pom"
+          cp "target/$a-$v.jar" "target/$a-$v-sources.jar" "target/$a-$v-javadoc.jar" "$d/"
+          for f in "$d"/*; do
+            gpg --batch --yes --pinentry-mode loopback --passphrase "$MAVEN_GPG_PASSPHRASE" -ab "$f"
+            md5sum "$f" | cut -d' ' -f1 > "$f.md5"; sha1sum "$f" | cut -d' ' -f1 > "$f.sha1"
+          done
+          (cd bundle && zip -qr ../central-bundle.zip .)
+          auth=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
+          curl -fsS -X POST -H "Authorization: Bearer $auth" -F "bundle=@central-bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=$a-$v"
+          echo "Maven Central: $g:$a:$v uploaded" >> "$GITHUB_STEP_SUMMARY"
+
+  nuget:
+    needs: plan
+    if: needs.plan.outputs.nuget != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        proj: ${{ fromJSON(needs.plan.outputs.nuget) }}
+    env:
+      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+      - name: Pack
+        run: dotnet pack "${{ matrix.proj }}" -c Release -o nupkgs -p:RepositoryUrl=https://github.com/$GITHUB_REPOSITORY -p:RepositoryType=git
+      - name: Push to GitHub Packages (NuGet)
+        run: dotnet nuget push "nupkgs/*.nupkg" --source "https://nuget.pkg.github.com/$GH_PACKAGES_OWNER/index.json" --api-key "${{ secrets.GITHUB_TOKEN }}" --skip-duplicate
+      - name: Push to nuget.org (needs NUGET_API_KEY)
+        if: env.NUGET_API_KEY != ''
+        run: dotnet nuget push "nupkgs/*.nupkg" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
+      - if: env.NUGET_API_KEY == ''
+        run: echo "::notice::NUGET_API_KEY not set - nuget.org skipped"
+
+  rubygems:
+    needs: plan
+    if: needs.plan.outputs.gem != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        gemspec: ${{ fromJSON(needs.plan.outputs.gem) }}
+    env:
+      RUBYGEMS_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - name: Build gem
+        id: build
+        run: |
+          cd "$(dirname "${{ matrix.gemspec }}")"
+          # GitHub Packages links a gem to its repository through metadata["github_repo"] (set here, in CI only)
+          ruby -e 'require "rubygems/package"
+                   spec = Gem::Specification.load(ARGV[0]) or abort("cannot load #{ARGV[0]}")
+                   spec.metadata["github_repo"] ||= "ssh://github.com/#{ENV.fetch("GITHUB_REPOSITORY")}"
+                   file = Gem::Package.build(spec)
+                   File.rename(file, File.join(ENV.fetch("GITHUB_WORKSPACE"), "out.gem"))
+                   File.write(ENV.fetch("GITHUB_OUTPUT"), "name=#{spec.name}\nversion=#{spec.version}\n", mode: "a")' "$(basename "${{ matrix.gemspec }}")"
+      - name: Push to GitHub Packages (RubyGems)
+        env:
+          GEM_HOST_API_KEY: Bearer ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          out=$(gem push --host "https://rubygems.pkg.github.com/$GH_PACKAGES_OWNER" out.gem 2>&1) && echo "$out" || {
+            echo "$out"; echo "$out" | grep -qi -E 'already|exists|conflict' && echo "already on GitHub Packages - skipped" || exit 1; }
+      - name: Push to rubygems.org (needs RUBYGEMS_API_KEY)
+        if: env.RUBYGEMS_API_KEY != ''
+        env:
+          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
+        run: |
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' "https://rubygems.org/api/v2/rubygems/${{ steps.build.outputs.name }}/versions/${{ steps.build.outputs.version }}.json")" = 200 ]; then
+            echo "already on rubygems.org - skipped"; exit 0; fi
+          gem push out.gem
+      - if: env.RUBYGEMS_API_KEY == ''
+        run: echo "::notice::RUBYGEMS_API_KEY not set - rubygems.org skipped"
+
+  pub-dev:
+    needs: plan
+    if: needs.plan.outputs.pub != '[]' && vars.PUB_DEV_ENABLED == 'true' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.plan.outputs.pub) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+      - name: Publish to pub.dev (automated publishing, OIDC)
+        working-directory: ${{ matrix.dir }}
+        run: |
+          name=$(awk '/^name:/{print $2; exit}' pubspec.yaml); ver=$(awk '/^version:/{print $2; exit}' pubspec.yaml)
+          if curl -fs "https://pub.dev/api/packages/$name/versions/$ver" >/dev/null; then echo "$name $ver already on pub.dev - skipped"; exit 0; fi
+          dart pub get && dart pub publish --force
+
+  checksums:
+    needs: plan
+    if: needs.plan.outputs.root == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Add SHA256SUMS to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for i in $(seq 1 30); do gh release view "$TAG" >/dev/null 2>&1 && break; sleep 30; done
+          gh release view "$TAG" >/dev/null 2>&1 || { echo "::notice::no GitHub Release for $TAG after 15 min - skipped"; exit 0; }
+          # wait until the release workflow stops adding assets
+          prev=-1; for i in $(seq 1 20); do n=$(gh release view "$TAG" --json assets --jq '.assets|length'); [ "$n" = "$prev" ] && [ "$n" != 0 ] && break; prev=$n; sleep 30; done
+          mkdir -p assets && cd assets
+          gh release download "$TAG" --skip-existing
+          rm -f SHA256SUMS SHA256SUMS.txt
+          [ -n "$(ls -A)" ] || { echo "release has no assets - skipped"; exit 0; }
+          sha256sum -- * > ../SHA256SUMS && cat ../SHA256SUMS
+          gh release upload "$TAG" ../SHA256SUMS --clobber
