@@ -116,6 +116,8 @@ jobs:
             if ! git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$t" >/dev/null; then
               echo "::notice::$mod: tag $t does not exist - skipped (subdirectory modules need a tag '$dir/vX.Y.Z')"; continue
             fi
+            # the module path that counts is the one in go.mod at the Go tag (it can differ from the release tag)
+            tmod=$(curl -fsS "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$t/$dir/go.mod" | awk '/^module /{print $2; exit}') && [ -n "$tmod" ] && mod=$tmod
             esc=$(echo "$mod" | sed -E 's/([A-Z])/!\L\1/g')
             for i in 1 2 3 4 5; do
               code=$(curl -s -o /tmp/info -w '%{http_code}' "https://proxy.golang.org/$esc/@v/v$VERSION.info")
